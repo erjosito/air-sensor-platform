@@ -17,3 +17,7 @@ local.settings.json
 *.zip
 *.publishsettings
 .vscode/
+
+# Local firmware build output and device credentials
+firmware/.pio/
+firmware/include/secrets.h
