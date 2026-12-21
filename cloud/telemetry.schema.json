@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Indoor air quality reading",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "capturedAt",
+    "readings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "capturedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "readings": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "pm1_0_ug_m3": {
+          "type": "number",
+          "minimum": 0
+        },
+        "pm2_5_ug_m3": {
+          "type": "number",
+          "minimum": 0
+        },
+        "pm4_0_ug_m3": {
+          "type": "number",
+          "minimum": 0
+        },
+        "pm10_0_ug_m3": {
+          "type": "number",
+          "minimum": 0
+        },
+        "temperature_c": {
+          "type": "number"
+        },
+        "relative_humidity_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "co2_ppm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "voc_index": {
+          "type": "number",
+          "minimum": 0
+        },
+        "nox_index": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

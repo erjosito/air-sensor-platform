@@ -1,0 +1,4 @@
+azure-data-tables==12.7.0
+azure-functions==2.4.0
+azure-identity==1.27.1
+jsonschema==4.26.0

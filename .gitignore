@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local Function settings and credentials
+local.settings.json
+.env
+.env.*
+!.env.example
+*.bicepparam
+!*.bicepparam.example
+
+# Deployment and editor output
+*.zip
+*.publishsettings
+.vscode/
