@@ -20,4 +20,4 @@ local.settings.json
 
 # Local firmware build output and device credentials
 firmware/.pio/
-firmware/include/secrets.h
+firmware/ArduinoAirSensor/secrets.h
