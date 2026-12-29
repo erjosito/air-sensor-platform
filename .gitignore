@@ -1,4 +1,5 @@
 .venv/
+.venv312/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -21,3 +22,7 @@ local.settings.json
 # Local firmware build output and device credentials
 firmware/.pio/
 firmware/ArduinoAirSensor/secrets.h
+
+# Locally generated Function extension artifacts
+cloud/bin/
+cloud/obj/
