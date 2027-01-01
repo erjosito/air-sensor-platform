@@ -2,6 +2,7 @@
 
 #include "touchscreen.h"
 #include "screen_frame.h"
+#include "screen_motion.h"
 #include "screen_readings.h"
 #include "weather_root_ca.h"
 
@@ -12,6 +13,7 @@
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
+#include <JPEGDEC.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -40,8 +42,11 @@ constexpr uint32_t retryMs = 30000;
 constexpr int tabX = 24, tabY = 76, tabWidth = 242, tabHeight = 47, tabStep = 255;
 constexpr int cardX = 24, cardY = 173, cardWidth = 116, cardHeight = 83;
 constexpr int cardStepX = 125, cardStepY = 94;
-constexpr int themeX = 451, themeY = 19, themeWidth = 127, themeHeight = 42;
-constexpr int weatherX = 221, alertsX = 332, viewWidth = 103;
+constexpr int headerY = 19, headerHeight = 42, viewWidth = 103;
+constexpr int weatherX = 221, alertsX = 332, settingsX = 443;
+constexpr int themeX = 570, themeY = 103, themeWidth = 182, themeHeight = 48;
+constexpr int motionY = 211, slideshowY = 319;
+constexpr int photoControlsY = 423, photoControlsHeight = 48;
 constexpr uint32_t weatherRefreshMs = 1800000, weatherMaxAgeMs = 5400000;
 constexpr char weatherUrl[] =
     "https://api.open-meteo.com/v1/forecast?latitude=48.1374&longitude=11.5755"
@@ -65,6 +70,7 @@ constexpr Palette dark{rgb565(0x101820), rgb565(0x1C2834), rgb565(0xF1F6FA),
                        rgb565(0xB4C4D0), rgb565(0x67E0C1), rgb565(0x102720),
                        rgb565(0x20463F), rgb565(0x465A68), rgb565(0x462B20), rgb565(0xFFD09E)};
 constexpr char themeKey[] = "dark-mode";
+constexpr char motionKey[] = "ken-burns";
 
 struct Metric { const char* key; const char* label; const char* units; };
 constexpr Metric metrics[metricCount] = {
@@ -102,7 +108,14 @@ struct Forecast {
     uint32_t fetched = 0;
     bool attempted = false;
 };
-enum class View { History, Weather, Alerts };
+enum class View { History, Weather, Alerts, Settings, Photos };
+enum class PhotoState { Loading, Ready, Empty, Unavailable };
+
+struct PhotoReply {
+    PhotoState state = PhotoState::Loading;
+    uint16_t* frame = nullptr;
+    int count = 0, position = 0;
+};
 
 Room rooms[roomCount];
 esp_lcd_panel_handle_t panel = nullptr;
@@ -113,10 +126,21 @@ uint8_t touchAddress = 0;
 int room = 0;
 int metric = 0;
 View view = View::History;
+View viewBeforeSettings = View::History;
 int weatherTab = 0;
 bool fingerDown = false;
 bool screenAsleep = false;
 bool darkMode = false;
+bool kenBurns = false, relayConfigured = false, photoLoading = false;
+uint16_t* photoFrame = nullptr;
+uint32_t photoStarted = 0;
+int photoCount = 0, photoPosition = 0;
+PhotoState photoState = PhotoState::Loading;
+portMUX_TYPE photoLock = portMUX_INITIALIZER_UNLOCKED;
+uint32_t photoGeneration = 0;
+bool photoRequested = false, photoReplyReady = false;
+int photoDirection = 0;
+PhotoReply photoReply;
 bool themeStorageReady = false;
 Preferences themeStorage;
 uint32_t lastActivity = 0;
@@ -214,6 +238,65 @@ bool presentFrame() {
     return true;
 }
 
+void requestPhoto(int direction) {
+    portENTER_CRITICAL(&photoLock);
+    ++photoGeneration;
+    photoDirection = direction;
+    photoRequested = true;
+    portEXIT_CRITICAL(&photoLock);
+    if (!photoFrame) photoState = PhotoState::Loading;
+    photoLoading = true;
+    nextDraw = millis();
+}
+
+void closePhotos() {
+    portENTER_CRITICAL(&photoLock);
+    ++photoGeneration;
+    photoRequested = false;
+    auto* discarded = photoReply.frame;
+    photoReply.frame = nullptr;
+    photoReplyReady = false;
+    portEXIT_CRITICAL(&photoLock);
+    free(discarded);
+    free(photoFrame);
+    photoFrame = nullptr;
+    photoCount = 0;
+    photoLoading = false;
+    view = View::Settings;
+    nextDraw = millis();
+}
+
+void startPhotos() {
+    view = View::Photos;
+    if (relayConfigured) {
+        requestPhoto(0);
+        return;
+    }
+    photoFrame = static_cast<uint16_t*>(ps_malloc(frameBytes));
+    if (!photoFrame) {
+        Serial.println("Unable to allocate slideshow preview frame.");
+        photoState = PhotoState::Unavailable;
+    } else {
+        for (int y = 0; y < height; ++y) {
+            screen.drawFastHLine(0, y, width, rgb565(0x719AB5 - (y / 4) * 0x0100));
+        }
+        screen.fillCircle(555, 124, 54, rgb565(0xFFE399));
+        screen.fillTriangle(-60, 385, 225, 100, 558, 385, rgb565(0x3E5777));
+        screen.fillTriangle(175, 149, 225, 100, 293, 159, rgb565(0xDCE8F3));
+        screen.fillTriangle(290, 385, 570, 191, 862, 385, rgb565(0x315C6B));
+        screen.fillRect(0, 371, width, 109, rgb565(0x246688));
+        for (int i = 0; i < 12; ++i) {
+            screen.drawFastHLine(455 - i * 8, 378 + i * 7, 82 + i * 16, rgb565(0x5C91A7));
+        }
+        memcpy(photoFrame, pixels, frameBytes);
+        photoState = PhotoState::Ready;
+        photoStarted = millis();
+        photoPosition = 0;
+        Serial.printf("Synthetic slideshow preview ready (Ken Burns %s).\n", kenBurns ? "on" : "off");
+    }
+    nextDraw = millis();
+}
+
 bool touchRead(uint16_t reg, uint8_t* data, size_t size) {
     Wire.beginTransmission(touchAddress);
     Wire.write(reg >> 8);
@@ -258,15 +341,46 @@ void updateTouch() {
     if (!pointRead) return;
     const int x = point[1] | (point[2] << 8);
     const int y = point[3] | (point[4] << 8);
-    if (x >= themeX && x < themeX + themeWidth && y >= themeY && y < themeY + themeHeight) {
-        darkMode = !darkMode;
-        if (themeStorageReady && themeStorage.putBool(themeKey, darkMode) == 0) {
-            Serial.println("Unable to save touchscreen theme.");
+    if (view == View::Photos) {
+        if (y >= photoControlsY && y < photoControlsY + photoControlsHeight) {
+            if (x >= 660 && x < 776) closePhotos();
+            else if (!photoLoading && photoCount > 1) {
+                if (x >= 24 && x < 140) requestPhoto(-1);
+                else if (x >= 152 && x < 268) requestPhoto(1);
+            }
         }
-        nextDraw = millis();
         return;
     }
-    if (y >= themeY && y < themeY + themeHeight) {
+    if (view == View::Settings) {
+        if (x >= settingsX && x < settingsX + viewWidth && y >= headerY && y < headerY + headerHeight) {
+            view = viewBeforeSettings;
+            nextDraw = millis();
+        } else if (x >= themeX && x < themeX + themeWidth) {
+            if (y >= themeY && y < themeY + themeHeight) {
+                darkMode = !darkMode;
+                if (themeStorageReady && themeStorage.putBool(themeKey, darkMode) == 0) {
+                    Serial.println("Unable to save touchscreen theme.");
+                }
+                nextDraw = millis();
+            } else if (y >= motionY && y < motionY + themeHeight) {
+                kenBurns = !kenBurns;
+                if (themeStorageReady && themeStorage.putBool(motionKey, kenBurns) == 0) {
+                    Serial.println("Unable to save slideshow motion setting.");
+                }
+                nextDraw = millis();
+            } else if (y >= slideshowY && y < slideshowY + themeHeight) {
+                startPhotos();
+            }
+        }
+        return;
+    }
+    if (y >= headerY && y < headerY + headerHeight) {
+        if (x >= settingsX && x < settingsX + viewWidth) {
+            viewBeforeSettings = view;
+            view = View::Settings;
+            nextDraw = millis();
+            return;
+        }
         const auto target = x >= weatherX && x < weatherX + viewWidth ? View::Weather :
                             x >= alertsX && x < alertsX + viewWidth ? View::Alerts : View::History;
         if (target != View::History) {
@@ -312,9 +426,68 @@ void text(int x, int y, const GFXfont& font, uint16_t color, const char* label) 
 }
 
 void viewButton(const Palette& colors, int x, const char* label, bool active) {
-    screen.fillRoundRect(x, themeY, viewWidth, themeHeight, 13, active ? colors.accent : colors.surface);
-    if (!active) screen.drawRoundRect(x, themeY, viewWidth, themeHeight, 13, colors.border);
-    text(x + 12, themeY + 27, FreeSans9pt7b, active ? colors.onAccent : colors.ink, label);
+    screen.fillRoundRect(x, headerY, viewWidth, headerHeight, 13, active ? colors.accent : colors.surface);
+    if (!active) screen.drawRoundRect(x, headerY, viewWidth, headerHeight, 13, colors.border);
+    text(x + 12, headerY + 27, FreeSans9pt7b, active ? colors.onAccent : colors.ink, label);
+}
+
+void drawSettings(const Palette& colors) {
+    text(25, 48, FreeSansBold18pt7b, colors.ink, "Settings");
+    viewButton(colors, settingsX, "Back", false);
+    const auto row = [&](int y, const char* title, const char* detail, const char* action) {
+        screen.fillRoundRect(24, y - 27, 752, 102, 15, colors.surface);
+        screen.drawRoundRect(24, y - 27, 752, 102, 15, colors.border);
+        text(48, y + 13, FreeSans12pt7b, colors.ink, title);
+        text(48, y + 42, FreeSans9pt7b, colors.muted, detail);
+        screen.fillRoundRect(themeX, y, themeWidth, themeHeight, 13, colors.accent);
+        text(themeX + 16, y + 30, FreeSans9pt7b, colors.onAccent, action);
+    };
+    row(themeY, "Display appearance", darkMode ? "Current theme: Dark" : "Current theme: Light",
+        darkMode ? "Use light mode" : "Use dark mode");
+    row(motionY, "Ken Burns effect", "Slow pan and zoom in the photo slideshow",
+        kenBurns ? "On - turn off" : "Off - turn on");
+    row(slideshowY, "Photo slideshow", relayConfigured ? "Show photos from today's playlist" :
+        "Synthetic image only - photo relay not configured",
+        relayConfigured ? "Start slideshow" : "Preview slideshow");
+}
+
+bool drawPhotos(const Palette& colors, uint32_t now) {
+    if (photoState == PhotoState::Ready && photoFrame) {
+        if (kenBurns) {
+            static uint16_t columns[width];
+            uint32_t elapsed = now - photoStarted;
+            if (photoCount <= 1) {
+                elapsed %= 2 * photoDurationMs;
+                if (elapsed > photoDurationMs) elapsed = 2 * photoDurationMs - elapsed;
+            }
+            const auto crop = photoCrop(width, height, elapsed, true, photoPosition % 2 != 0);
+            renderPhoto(photoFrame, pixels, width, height, crop, columns);
+        } else {
+            memcpy(pixels, photoFrame, frameBytes);
+        }
+    } else {
+        screen.fillScreen(colors.background);
+        const char* status = photoState == PhotoState::Empty ? "No photos for today" :
+                             photoState == PhotoState::Unavailable ? "Slideshow unavailable" :
+                             WiFi.status() != WL_CONNECTED ? "Waiting for Wi-Fi..." : "Loading today's photos...";
+        text(30, 100, FreeSansBold18pt7b, colors.ink, status);
+    }
+    const auto button = [&](int x, const char* label) {
+        screen.fillRoundRect(x, photoControlsY, 116, photoControlsHeight, 13, colors.surface);
+        text(x + 15, photoControlsY + 30, FreeSans9pt7b, colors.ink, label);
+    };
+    button(660, "Done");
+    if (!photoLoading && photoCount > 1) {
+        button(24, "Previous");
+        button(152, "Next");
+    }
+    if (!relayConfigured && photoState == PhotoState::Ready) {
+        screen.fillRoundRect(24, photoControlsY, 186, photoControlsHeight, 13, colors.surface);
+        text(39, photoControlsY + 30, FreeSans9pt7b, colors.ink, "Synthetic preview");
+    }
+    if (!kenBurns || photoState != PhotoState::Ready) return presentFrame();
+    framePresented = false;
+    return panelCheck("photo draw", esp_lcd_panel_draw_bitmap(panel, 0, 0, width, height, pixels));
 }
 
 bool matchesLocalDate(const Forecast& data, time_t utc) {
@@ -536,6 +709,13 @@ void plot(const Palette& colors, const float* values, size_t count, const char* 
 void drawHistory(const Palette& colors, const CloudData& data, uint32_t now);
 
 bool render() {
+    const Palette& colors = darkMode ? dark : light;
+    if (view == View::Photos) return drawPhotos(colors, millis());
+    screen.fillScreen(colors.background);
+    if (view == View::Settings) {
+        drawSettings(colors);
+        return presentFrame();
+    }
     CloudData data;
     RoomSnapshot snapshots[roomCount];
     Forecast today;
@@ -562,17 +742,13 @@ bool render() {
     const float* values = room == 0 ? (localReady ? local : nullptr) :
                           (snapshots[room].at ? snapshots[room].readings : nullptr);
 
-    const Palette& colors = darkMode ? dark : light;
-    screen.fillScreen(colors.background);
     const bool showWeather = view == View::Weather;
     text(25, 48, FreeSansBold18pt7b, colors.ink, showWeather ? "Munich" : "Air quality");
     viewButton(colors, weatherX, showWeather ? "Sensors" : "Weather", showWeather);
     char alertLabel[20];
     snprintf(alertLabel, sizeof(alertLabel), "Alerts (%d)", alertCount);
     viewButton(colors, alertsX, alertLabel, view == View::Alerts);
-    screen.fillRoundRect(themeX, themeY, themeWidth, themeHeight, 13, colors.surface);
-    screen.drawRoundRect(themeX, themeY, themeWidth, themeHeight, 13, colors.border);
-    text(themeX + 19, themeY + 27, FreeSans9pt7b, colors.ink, darkMode ? "Light mode" : "Dark mode");
+    viewButton(colors, settingsX, "Settings", false);
     if (showWeather) {
         drawWeather(colors, today, now, utc);
         return presentFrame();
@@ -672,6 +848,79 @@ public:
     const size_t capacity;
     size_t used = 0;
 };
+
+constexpr int maxPhotos = 12;
+
+bool validPhotoId(const char* id) {
+    if (!id || !*id) return false;
+    for (size_t i = 0; id[i]; ++i) {
+        const char c = id[i];
+        if (i >= 64 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    return true;
+}
+
+int decodePhotoBlock(JPEGDRAW* block) {
+    if (block->x < 0 || block->x >= width || block->y < 0 || block->y >= height) return 0;
+    const int w = min(width - block->x, block->iWidthUsed);
+    const int h = min(height - block->y, block->iHeight);
+    auto* frame = static_cast<uint16_t*>(block->pUser);
+    for (int row = 0; row < h; ++row) {
+        memcpy(frame + (block->y + row) * width + block->x,
+               block->pPixels + row * block->iWidth, w * sizeof(uint16_t));
+    }
+    return 1;
+}
+
+uint16_t* fetchPhoto(const String& url, const char* functionKey, const char* rootCa) {
+    constexpr size_t capacity = 384 * 1024;
+    std::unique_ptr<char, decltype(&free)> storage(static_cast<char*>(ps_malloc(capacity)), free);
+    if (!storage) {
+        Serial.println("Unable to allocate JPEG response buffer.");
+        return nullptr;
+    }
+    WiFiClientSecure tls;
+    tls.setCACert(rootCa);
+    tls.setHandshakeTimeout(5);
+    HTTPClient http;
+    http.setConnectTimeout(4000);
+    http.setTimeout(5000);
+    if (!http.begin(tls, url)) {
+        Serial.println("Unable to initialize photo HTTPS request.");
+        return nullptr;
+    }
+    http.addHeader("x-functions-key", functionKey);
+    const char* headers[] = {"Content-Type"};
+    http.collectHeaders(headers, 1);
+    const int status = http.GET();
+    const int expected = http.getSize();
+    ResponseBuffer buffer(storage.get(), capacity);
+    const int received = status == HTTP_CODE_OK && expected <= static_cast<int>(capacity) &&
+                         http.header("Content-Type") == "image/jpeg" ? http.writeToStream(&buffer) : 0;
+    http.end();
+    if (received <= 0 || static_cast<size_t>(received) != buffer.used || (expected >= 0 && received != expected)) {
+        Serial.printf("Slideshow image request failed (HTTP %d, body %d).\n", status, received);
+        return nullptr;
+    }
+    auto decoder = std::unique_ptr<JPEGDEC>(new (std::nothrow) JPEGDEC);
+    if (!decoder || !decoder->openRAM(reinterpret_cast<uint8_t*>(storage.get()), received, decodePhotoBlock)) {
+        Serial.println("Unable to open slideshow JPEG.");
+        return nullptr;
+    }
+    auto* frame = decoder->getWidth() == width && decoder->getHeight() == height ?
+                  static_cast<uint16_t*>(ps_malloc(frameBytes)) : nullptr;
+    if (frame) {
+        decoder->setPixelType(RGB565_LITTLE_ENDIAN);
+        decoder->setUserPointer(frame);
+        if (!decoder->decode(0, 0, 0)) {
+            free(frame);
+            frame = nullptr;
+        }
+    }
+    decoder->close();
+    if (!frame) Serial.println("Slideshow JPEG decode failed; expected an 800x480 baseline JPEG.");
+    return frame;
+}
 
 float readNumber(JsonVariantConst value) {
     return value.is<float>() ? value.as<float>() : NAN;
@@ -807,7 +1056,8 @@ bool loadCloud(const char* url, const char* functionKey, const char* rootCa, int
 }
 }
 
-bool begin(Room local, const Room (&remote)[remoteRoomCount]) {
+bool begin(Room local, const Room (&remote)[remoteRoomCount], bool photoRelayConfigured) {
+    relayConfigured = photoRelayConfigured;
     rooms[0] = local;
     for (size_t i = 0; i < remoteRoomCount; ++i) rooms[i + 1] = remote[i];
     if (!startPanel()) return false;
@@ -821,6 +1071,7 @@ bool begin(Room local, const Room (&remote)[remoteRoomCount]) {
     themeStorageReady = themeStorage.begin("air-screen");
     if (themeStorageReady) {
         darkMode = themeStorage.getBool(themeKey, false);
+        kenBurns = themeStorage.getBool(motionKey, false);
     } else {
         Serial.println("Unable to open touchscreen theme storage; changes won't survive reboot.");
     }
@@ -855,15 +1106,97 @@ void tick() {
     if (touchAddress && !screenAsleep && !fingerDown && now - lastActivity >= screenIdleMs) {
         if (setBacklight(false)) {
             screenAsleep = true;
+            if (view == View::Photos) closePhotos();
             Serial.println("Touchscreen backlight off (idle).");
         } else {
             lastActivity = now - screenIdleMs + 3000;
         }
     }
+    if (view == View::Photos) {
+        PhotoReply reply;
+        portENTER_CRITICAL(&photoLock);
+        const bool ready = photoReplyReady;
+        if (ready) {
+            reply = photoReply;
+            photoReply.frame = nullptr;
+            photoReplyReady = false;
+        }
+        portEXIT_CRITICAL(&photoLock);
+        if (ready) {
+            free(photoFrame);
+            photoFrame = reply.frame;
+            photoState = reply.state;
+            photoLoading = false;
+            photoCount = reply.count;
+            photoPosition = reply.position;
+            photoStarted = nextDraw = now;
+        }
+        if (!photoLoading && photoState == PhotoState::Ready && photoCount > 1 &&
+            now - photoStarted >= photoDurationMs) {
+            requestPhoto(1);
+            now = millis();
+        }
+    }
     if (!screenAsleep && static_cast<int32_t>(now - nextDraw) >= 0) {
-        nextDraw = now + 3000;
+        const bool animate = view == View::Photos && photoState == PhotoState::Ready && kenBurns && !photoLoading;
+        nextDraw = now + (animate ? motionFrameMs : 3000);
         render();
     }
+}
+
+void pollPhotos(const char* url, const char* functionKey, const char* rootCa) {
+    static char ids[maxPhotos][65];
+    static int count = 0, cursor = 0;
+    portENTER_CRITICAL(&photoLock);
+    const bool requested = photoRequested;
+    const uint32_t generation = photoGeneration;
+    const int direction = photoDirection;
+    photoRequested = false;
+    portEXIT_CRITICAL(&photoLock);
+    if (!requested) return;
+
+    PhotoReply reply;
+    reply.state = PhotoState::Unavailable;
+    const String base(url);
+    if (!base.startsWith("https://") || !base.endsWith("/api/photos") || !*functionKey) {
+        Serial.println("Slideshow relay requires an HTTPS /api/photos URL and a display key.");
+    } else {
+        bool valid = true;
+        if (direction == 0) {
+            JsonDocument playlist;
+            count = cursor = 0;
+            valid = fetchJson(base + "/playlist", rootCa, functionKey, "Slideshow playlist", playlist);
+            if (valid) {
+                const auto items = playlist["photos"].as<JsonArrayConst>();
+                valid = !items.isNull() && items.size() <= maxPhotos;
+                for (const auto item : items) {
+                    const char* id = item["id"].as<const char*>();
+                    if (!valid || !validPhotoId(id)) { valid = false; break; }
+                    strcpy(ids[count++], id);
+                }
+                if (!valid) Serial.println("Slideshow playlist has invalid photo IDs or size.");
+            }
+        }
+        if (valid && count == 0) reply.state = PhotoState::Empty;
+        if (valid && count > 0) {
+            const int position = (cursor + direction + count) % count;
+            reply.frame = fetchPhoto(base + "/image/" + ids[position], functionKey, rootCa);
+            if (reply.frame) {
+                cursor = position;
+                reply.state = PhotoState::Ready;
+            }
+            reply.count = count;
+            reply.position = cursor;
+        }
+    }
+    portENTER_CRITICAL(&photoLock);
+    if (generation == photoGeneration) {
+        photoReply = reply;
+        photoReplyReady = true;
+        reply.frame = nullptr;
+    }
+    portEXIT_CRITICAL(&photoLock);
+    free(reply.frame);
 }
 
 void pollWeather() {

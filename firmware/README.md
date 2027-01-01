@@ -56,10 +56,26 @@ without printing the keys.
 After two minutes without touch, the LCD backlight turns off while sensing,
 uploading and history refresh continue. Tap once to wake the display; the wake
 tap does not change the selected room or metric.
-Tap **Dark mode** or **Light mode** at the top to switch themes. The Waveshare
-remembers the choice after a reboot; either theme uses the same idle timeout.
+Open **Settings** and use **Display appearance** to switch between light and
+dark themes. **Back** returns to the previous view. The Waveshare remembers the
+choice after a reboot; either theme uses the same idle timeout.
 The display skips unchanged frames and updates only changed bands of rows
 to reduce visible tearing during periodic refreshes.
+
+In **Settings**, turn on **Ken Burns effect** to pan and zoom slowly during the
+photo slideshow. It is off by default and the choice survives a reboot.
+**Preview slideshow** uses a built-in synthetic landscape without Wi-Fi or
+OneDrive. Tap **Done** to return to Settings. The two-minute idle timeout still
+turns off the screen.
+
+To use a configured photo relay instead of the preview, set `PHOTO_RELAY_URL`
+and `PHOTO_RELAY_FUNCTION_KEY` in the ignored `waveshare_secrets.h` before
+building. Use the relay's HTTPS `/api/photos` base URL and a dedicated
+`display_photos` function key, not a host or admin key. **Start slideshow**
+then loads today's playlist; multiple photos advance automatically and can
+also be browsed with **Previous** and **Next**. The relay must serve baseline
+800x480 JPEGs (up to 384 KiB). OneDrive sign-in and photo import are handled
+outside the device and are not enabled by flashing this firmware.
 
 Tap **Weather** for Munich conditions and forecasts from [Open-Meteo](https://open-meteo.com/).
 Weather uses the whole dashboard area; tap **Sensors** to return to your room and chart.

@@ -425,6 +425,13 @@ void processNetwork() {
 }
 
 #ifdef AIR_SENSOR_WAVESHARE
+#ifndef PHOTO_RELAY_URL
+#define PHOTO_RELAY_URL ""
+#endif
+#ifndef PHOTO_RELAY_FUNCTION_KEY
+#define PHOTO_RELAY_FUNCTION_KEY ""
+#endif
+
 void networkTask(void*) {
     setupNetwork();
     while (true) processNetwork();
@@ -433,6 +440,7 @@ void networkTask(void*) {
 void historyTask(void*) {
     while (true) {
         if (WiFi.status() == WL_CONNECTED && clockIsSynchronized()) {
+            touchscreen::pollPhotos(PHOTO_RELAY_URL, PHOTO_RELAY_FUNCTION_KEY, AZURE_IOT_ROOT_CA);
             touchscreen::pollCloud(TOUCHSCREEN_API_URL, TOUCHSCREEN_FUNCTION_KEY, AZURE_IOT_ROOT_CA);
             touchscreen::pollWeather();
         }
@@ -483,8 +491,8 @@ void setup() {
         return;
     }
     delay(3000);
-    screenReady = touchscreen::begin({IOT_DEVICE_ID, TOUCHSCREEN_LOCAL_LABEL},
-                                     TOUCHSCREEN_REMOTE_ROOMS);
+    screenReady = touchscreen::begin({IOT_DEVICE_ID, TOUCHSCREEN_LOCAL_LABEL}, TOUCHSCREEN_REMOTE_ROOMS,
+                                     *PHOTO_RELAY_URL && *PHOTO_RELAY_FUNCTION_KEY);
     if (!*TOUCHSCREEN_FUNCTION_KEY) Serial.println("Touchscreen cloud history is not configured.");
     if (configurationValid) {
         latestReadings = xQueueCreate(1, sizeof(SensorReadings));

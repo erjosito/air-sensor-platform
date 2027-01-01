@@ -12,6 +12,11 @@ static constexpr char TOUCHSCREEN_API_URL[] =
     "https://airq-func-vhxpgmr5we662.azurewebsites.net/api/touchscreen/telemetry";
 static constexpr char TOUCHSCREEN_FUNCTION_KEY[] = "";
 
+// Optional: relay base URL including /api/photos, with no trailing slash.
+// Use a function-level display_photos key, never a host or admin key.
+// #define PHOTO_RELAY_URL "https://your-relay.azurewebsites.net/api/photos"
+// #define PHOTO_RELAY_FUNCTION_KEY "replace-with-photo-relay-function-key"
+
 // Only configured room tabs are shown. Keep actual room names in the local file.
 static constexpr touchscreen::Room TOUCHSCREEN_REMOTE_ROOMS[] = {
     {"airq-sensor-00", "Room 1"},
