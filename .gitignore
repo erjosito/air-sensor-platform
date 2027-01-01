@@ -22,6 +22,7 @@ local.settings.json
 # Local firmware build output and device credentials
 firmware/.pio/
 firmware/ArduinoAirSensor/secrets.h
+firmware/ArduinoAirSensor/waveshare_secrets.h
 
 # Locally generated Function extension artifacts
 cloud/bin/

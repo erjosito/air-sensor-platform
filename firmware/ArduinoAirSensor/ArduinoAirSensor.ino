@@ -13,7 +13,15 @@
 
 #include "azure_iot_root_ca.h"
 
-#if __has_include("secrets.h")
+#ifdef AIR_SENSOR_WAVESHARE
+#include "screen_readings.h"
+#include "touchscreen.h"
+#if __has_include("waveshare_secrets.h")
+#include "waveshare_secrets.h"
+#else
+#include "waveshare_secrets.example.h"
+#endif
+#elif __has_include("secrets.h")
 #include "secrets.h"
 #else
 #include "secrets.example.h"
@@ -43,6 +51,11 @@ uint32_t lastTelemetryAtMs = 0;
 bool sensorReady = false;
 bool clockSyncRequested = false;
 bool configurationValid = false;
+#ifdef AIR_SENSOR_WAVESHARE
+QueueHandle_t latestReadings = nullptr;
+bool screenReady = false;
+bool sensorBusReady = false;
+#endif
 
 struct SensorReadings {
     float pm1;
@@ -74,9 +87,11 @@ bool configurationIsValid() {
         strcmp(IOT_DEVICE_KEY_BASE64, "replace-with-device-primary-key") == 0;
 
     if (placeholdersPresent) {
-        Serial.println(
-            "Create include/secrets.h from secrets.example.h and set the Wi-Fi "
-            "and registered device credentials.");
+#ifdef AIR_SENSOR_WAVESHARE
+        Serial.println("Set Wi-Fi and device credentials in waveshare_secrets.h.");
+#else
+        Serial.println("Set Wi-Fi and device credentials in secrets.h.");
+#endif
         return false;
     }
 
@@ -123,13 +138,19 @@ bool readSensor(SensorReadings& readings) {
     const bool finiteValues =
         isfinite(readings.pm1) && isfinite(readings.pm25) &&
         isfinite(readings.pm4) && isfinite(readings.pm10) &&
-        isfinite(readings.humidity) && isfinite(readings.temperature) &&
-        isfinite(readings.vocIndex) && isfinite(readings.noxIndex);
+        isfinite(readings.humidity) && isfinite(readings.temperature)
+#ifndef AIR_SENSOR_WAVESHARE
+        && isfinite(readings.vocIndex) && isfinite(readings.noxIndex)
+#endif
+        ;
     const bool schemaRangesValid =
         readings.pm1 >= 0 && readings.pm25 >= 0 && readings.pm4 >= 0 &&
         readings.pm10 >= 0 && readings.humidity >= 0 &&
-        readings.humidity <= 100 && readings.vocIndex >= 0 &&
-        readings.noxIndex >= 0;
+        readings.humidity <= 100
+#ifndef AIR_SENSOR_WAVESHARE
+        && readings.vocIndex >= 0 && readings.noxIndex >= 0
+#endif
+        ;
 
     if (!finiteValues || !schemaRangesValid) {
         Serial.println("SEN66 returned readings outside the telemetry schema.");
@@ -282,9 +303,15 @@ bool buildTelemetry(const SensorReadings& readings, String& payload) {
     values["pm10_0_ug_m3"] = readings.pm10;
     values["temperature_c"] = readings.temperature;
     values["relative_humidity_pct"] = readings.humidity;
+#ifdef AIR_SENSOR_WAVESHARE
+    if (readings.co2 != UINT16_MAX) values["co2_ppm"] = readings.co2;
+    if (readings.vocIndex > 0 && readings.vocIndex <= 500) values["voc_index"] = readings.vocIndex;
+    if (readings.noxIndex > 0 && readings.noxIndex <= 500) values["nox_index"] = readings.noxIndex;
+#else
     values["co2_ppm"] = readings.co2;
     values["voc_index"] = readings.vocIndex;
     values["nox_index"] = readings.noxIndex;
+#endif
 
     payload.reserve(measureJson(document) + 1);
     serializeJson(document, payload);
@@ -293,9 +320,16 @@ bool buildTelemetry(const SensorReadings& readings, String& payload) {
 
 bool publishTelemetry() {
     SensorReadings readings = {};
+#ifdef AIR_SENSOR_WAVESHARE
+    if (xQueuePeek(latestReadings, &readings, 0) != pdTRUE) {
+        Serial.println("Waiting for valid local readings to publish.");
+        return false;
+    }
+#else
     if (!readSensor(readings)) {
         return false;
     }
+#endif
 
     String payload;
     if (!buildTelemetry(readings, payload)) {
@@ -337,41 +371,14 @@ void startWifi() {
     Serial.println("Connecting to Wi-Fi.");
 }
 
-}  // namespace
-
-void setup() {
-    Serial.begin(115200);
-    delay(100);
-    Serial.println("\nAir sensor firmware starting.");
-
-    configurationValid = configurationIsValid();
-    if (!configurationValid) {
-        return;
-    }
-
-    Wire.begin();
-    sensorReady = initializeSensor();
-
+void setupNetwork() {
     tlsClient.setCACert(AZURE_IOT_ROOT_CA);
     mqttClient.setKeepAliveInterval(60000);
     mqttClient.setConnectionTimeout(15000);
     startWifi();
 }
 
-void loop() {
-    if (!configurationValid) {
-        delay(1000);
-        return;
-    }
-
-    if (!sensorReady) {
-        sensorReady = initializeSensor();
-        if (!sensorReady) {
-            delay(kNetworkRetryMs);
-            return;
-        }
-    }
-
+void processNetwork() {
     if (WiFi.status() != WL_CONNECTED) {
         if (mqttClient.connected()) {
             mqttClient.stop();
@@ -415,4 +422,106 @@ void loop() {
     }
 
     delay(10);
+}
+
+#ifdef AIR_SENSOR_WAVESHARE
+void networkTask(void*) {
+    setupNetwork();
+    while (true) processNetwork();
+}
+
+void historyTask(void*) {
+    while (true) {
+        if (WiFi.status() == WL_CONNECTED && clockIsSynchronized()) {
+            touchscreen::pollCloud(TOUCHSCREEN_API_URL, TOUCHSCREEN_FUNCTION_KEY, AZURE_IOT_ROOT_CA);
+            touchscreen::pollWeather();
+        }
+        delay(250);
+    }
+}
+
+void updateWaveshareSensor() {
+    static touchscreen::Co2Filter co2Filter;
+    static uint32_t nextRead = 0;
+    const uint32_t now = millis();
+    if (!timeReached(nextRead)) return;
+    nextRead = now + 3000;
+    if (!sensorReady) {
+        sensorReady = initializeSensor();
+        if (!sensorReady) return;
+        co2Filter = {};
+    }
+    SensorReadings r{};
+    if (!readSensor(r)) {
+        co2Filter.update(touchscreen::missingCo2);
+        if (latestReadings) xQueueReset(latestReadings);
+        return;
+    }
+    r.co2 = co2Filter.update(r.co2);
+    const touchscreen::Values values = {
+        r.co2 != UINT16_MAX ? static_cast<float>(r.co2) : NAN, r.pm25, r.temperature,
+        r.humidity, r.pm1, r.pm4, r.pm10,
+        (r.vocIndex > 0 && r.vocIndex <= 500) ? r.vocIndex : NAN,
+        (r.noxIndex > 0 && r.noxIndex <= 500) ? r.noxIndex : NAN,
+    };
+    if (screenReady) touchscreen::update(values);
+    if (latestReadings) xQueueOverwrite(latestReadings, &r);
+}
+#endif
+
+}  // namespace
+
+void setup() {
+    Serial.begin(115200);
+    delay(100);
+    Serial.println("\nAir sensor firmware starting.");
+    configurationValid = configurationIsValid();
+#ifdef AIR_SENSOR_WAVESHARE
+    sensorBusReady = Wire.begin(8, 9, 100000);
+    if (!sensorBusReady) {
+        Serial.println("Unable to start Waveshare I2C on GPIO8/GPIO9.");
+        return;
+    }
+    delay(3000);
+    screenReady = touchscreen::begin({IOT_DEVICE_ID, TOUCHSCREEN_LOCAL_LABEL},
+                                     TOUCHSCREEN_REMOTE_ROOMS);
+    if (!*TOUCHSCREEN_FUNCTION_KEY) Serial.println("Touchscreen cloud history is not configured.");
+    if (configurationValid) {
+        latestReadings = xQueueCreate(1, sizeof(SensorReadings));
+        if (!latestReadings || xTaskCreatePinnedToCore(networkTask, "air-network", 16384,
+                                                       nullptr, 1, nullptr, 0) != pdPASS) {
+            Serial.println("Unable to start Wi-Fi/IoT Hub worker; local readings only.");
+        } else if (screenReady &&
+                   xTaskCreatePinnedToCore(historyTask, "air-history", 16384,
+                                           nullptr, 1, nullptr, 0) != pdPASS) {
+            Serial.println("Unable to start touchscreen history worker.");
+        }
+    }
+#else
+    if (!configurationValid) return;
+    Wire.begin();
+    sensorReady = initializeSensor();
+    setupNetwork();
+#endif
+}
+
+void loop() {
+#ifdef AIR_SENSOR_WAVESHARE
+    if (screenReady) touchscreen::tick();
+    if (sensorBusReady) updateWaveshareSensor();
+    delay(10);
+#else
+    if (!configurationValid) {
+        delay(1000);
+        return;
+    }
+    if (!sensorReady) {
+        sensorReady = initializeSensor();
+        if (!sensorReady) {
+            delay(kNetworkRetryMs);
+            return;
+        }
+    }
+    processNetwork();
+#endif
 }
