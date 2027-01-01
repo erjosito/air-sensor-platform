@@ -35,6 +35,7 @@ constexpr size_t localCapacity = 60;
 constexpr size_t roomCount = remoteRoomCount + 1;
 constexpr int historyCount = roomCount * metricCount;
 constexpr uint32_t screenIdleMs = 120000;
+constexpr uint32_t photoLoadTimeoutMs = 25000;
 constexpr uint32_t snapshotRefreshMs = 120000;
 constexpr uint32_t selectedRefreshMs = 300000;
 constexpr uint32_t historyRefreshMs = 1800000;
@@ -44,8 +45,9 @@ constexpr int cardX = 24, cardY = 173, cardWidth = 116, cardHeight = 83;
 constexpr int cardStepX = 125, cardStepY = 94;
 constexpr int headerY = 19, headerHeight = 42, viewWidth = 103;
 constexpr int weatherX = 221, alertsX = 332, settingsX = 443;
-constexpr int themeX = 570, themeY = 103, themeWidth = 182, themeHeight = 48;
-constexpr int motionY = 211, slideshowY = 319;
+constexpr int settingsBackX = width - 24 - viewWidth;
+constexpr int themeX = 546, themeWidth = 206, themeHeight = 48;
+constexpr int themeY = 92, screensaverY = 190, slideshowY = 288, motionY = 386;
 constexpr int photoControlsY = 423, photoControlsHeight = 48;
 constexpr uint32_t weatherRefreshMs = 1800000, weatherMaxAgeMs = 5400000;
 constexpr char weatherUrl[] =
@@ -71,6 +73,7 @@ constexpr Palette dark{rgb565(0x101820), rgb565(0x1C2834), rgb565(0xF1F6FA),
                        rgb565(0x20463F), rgb565(0x465A68), rgb565(0x462B20), rgb565(0xFFD09E)};
 constexpr char themeKey[] = "dark-mode";
 constexpr char motionKey[] = "ken-burns";
+constexpr char screensaverKey[] = "idle-photos";
 
 struct Metric { const char* key; const char* label; const char* units; };
 constexpr Metric metrics[metricCount] = {
@@ -127,13 +130,15 @@ int room = 0;
 int metric = 0;
 View view = View::History;
 View viewBeforeSettings = View::History;
+View viewBeforePhotos = View::Settings;
 int weatherTab = 0;
 bool fingerDown = false;
 bool screenAsleep = false;
 bool darkMode = false;
 bool kenBurns = false, relayConfigured = false, photoLoading = false;
+bool idlePhotos = false, automaticPhotos = false;
 uint16_t* photoFrame = nullptr;
-uint32_t photoStarted = 0;
+uint32_t photoStarted = 0, photoRequestedAt = 0;
 int photoCount = 0, photoPosition = 0;
 PhotoState photoState = PhotoState::Loading;
 portMUX_TYPE photoLock = portMUX_INITIALIZER_UNLOCKED;
@@ -246,7 +251,7 @@ void requestPhoto(int direction) {
     portEXIT_CRITICAL(&photoLock);
     if (!photoFrame) photoState = PhotoState::Loading;
     photoLoading = true;
-    nextDraw = millis();
+    nextDraw = photoRequestedAt = millis();
 }
 
 void closePhotos() {
@@ -262,12 +267,15 @@ void closePhotos() {
     photoFrame = nullptr;
     photoCount = 0;
     photoLoading = false;
-    view = View::Settings;
+    automaticPhotos = false;
+    view = viewBeforePhotos;
     nextDraw = millis();
 }
 
-void startPhotos() {
+void startPhotos(bool automatic = false) {
+    viewBeforePhotos = view;
     view = View::Photos;
+    automaticPhotos = automatic;
     if (relayConfigured) {
         requestPhoto(0);
         return;
@@ -338,6 +346,10 @@ void updateTouch() {
         }
         return;
     }
+    if (pressed && automaticPhotos) {
+        closePhotos();
+        return;
+    }
     if (!pointRead) return;
     const int x = point[1] | (point[2] << 8);
     const int y = point[3] | (point[4] << 8);
@@ -352,7 +364,8 @@ void updateTouch() {
         return;
     }
     if (view == View::Settings) {
-        if (x >= settingsX && x < settingsX + viewWidth && y >= headerY && y < headerY + headerHeight) {
+        if (x >= settingsBackX && x < settingsBackX + viewWidth &&
+            y >= headerY && y < headerY + headerHeight) {
             view = viewBeforeSettings;
             nextDraw = millis();
         } else if (x >= themeX && x < themeX + themeWidth) {
@@ -360,6 +373,12 @@ void updateTouch() {
                 darkMode = !darkMode;
                 if (themeStorageReady && themeStorage.putBool(themeKey, darkMode) == 0) {
                     Serial.println("Unable to save touchscreen theme.");
+                }
+                nextDraw = millis();
+            } else if (y >= screensaverY && y < screensaverY + themeHeight) {
+                idlePhotos = !idlePhotos;
+                if (themeStorageReady && themeStorage.putBool(screensaverKey, idlePhotos) == 0) {
+                    Serial.println("Unable to save idle screensaver setting.");
                 }
                 nextDraw = millis();
             } else if (y >= motionY && y < motionY + themeHeight) {
@@ -425,30 +444,58 @@ void text(int x, int y, const GFXfont& font, uint16_t color, const char* label) 
     screen.print(label);
 }
 
-void viewButton(const Palette& colors, int x, const char* label, bool active) {
+void viewButton(const Palette& colors, int x, const char* label, bool active, bool centered = false) {
     screen.fillRoundRect(x, headerY, viewWidth, headerHeight, 13, active ? colors.accent : colors.surface);
     if (!active) screen.drawRoundRect(x, headerY, viewWidth, headerHeight, 13, colors.border);
-    text(x + 12, headerY + 27, FreeSans9pt7b, active ? colors.onAccent : colors.ink, label);
+    int labelX = x + 12, labelY = headerY + 27;
+    if (centered) {
+        int16_t left, top;
+        uint16_t labelWidth, labelHeight;
+        screen.setFont(&FreeSans9pt7b);
+        screen.getTextBounds(label, 0, 0, &left, &top, &labelWidth, &labelHeight);
+        labelX = x + (viewWidth - labelWidth) / 2 - left;
+        labelY = headerY + (headerHeight - labelHeight) / 2 - top;
+    }
+    text(labelX, labelY, FreeSans9pt7b, active ? colors.onAccent : colors.ink, label);
 }
 
 void drawSettings(const Palette& colors) {
     text(25, 48, FreeSansBold18pt7b, colors.ink, "Settings");
-    viewButton(colors, settingsX, "Back", false);
+    viewButton(colors, settingsBackX, "Back", false, true);
+    const auto panel = [&](int y, int h) {
+        screen.fillRoundRect(24, y, 752, h, 15, colors.surface);
+        screen.drawRoundRect(24, y, 752, h, 15, colors.border);
+    };
     const auto row = [&](int y, const char* title, const char* detail, const char* action) {
-        screen.fillRoundRect(24, y - 27, 752, 102, 15, colors.surface);
-        screen.drawRoundRect(24, y - 27, 752, 102, 15, colors.border);
         text(48, y + 13, FreeSans12pt7b, colors.ink, title);
         text(48, y + 42, FreeSans9pt7b, colors.muted, detail);
         screen.fillRoundRect(themeX, y, themeWidth, themeHeight, 13, colors.accent);
         text(themeX + 16, y + 30, FreeSans9pt7b, colors.onAccent, action);
     };
+    panel(themeY - 20, 88);
     row(themeY, "Display appearance", darkMode ? "Current theme: Dark" : "Current theme: Light",
         darkMode ? "Use light mode" : "Use dark mode");
-    row(motionY, "Ken Burns effect", "Slow pan and zoom in the photo slideshow",
-        kenBurns ? "On - turn off" : "Off - turn on");
+    panel(screensaverY - 20, 88);
+    row(screensaverY, "Idle screensaver",
+        idlePhotos ? (relayConfigured ? "Photo slideshow after 2 minutes" : "Photo slideshow - relay not configured") :
+                     "Black screen after 2 minutes",
+        idlePhotos ? "Use black screen" : "Use photo slideshow");
+    panel(slideshowY - 20, motionY - slideshowY + 88);
     row(slideshowY, "Photo slideshow", relayConfigured ? "Show photos from today's playlist" :
         "Synthetic image only - photo relay not configured",
         relayConfigured ? "Start slideshow" : "Preview slideshow");
+    screen.drawFastHLine(48, motionY - 18, 704, colors.border);
+    text(64, motionY + 13, FreeSans9pt7b, colors.ink, "Ken Burns effect");
+    text(64, motionY + 42, FreeSans9pt7b, colors.muted, "Slow pan and zoom");
+    constexpr int switchX = themeX + themeWidth - 68, switchWidth = 68;
+    constexpr int switchY = motionY + 7, switchHeight = 34;
+    text(switchX - 36, motionY + 30, FreeSans9pt7b, colors.ink, kenBurns ? "On" : "Off");
+    screen.fillRoundRect(switchX, switchY, switchWidth, switchHeight, 17,
+                         kenBurns ? colors.accent : colors.background);
+    screen.drawRoundRect(switchX, switchY, switchWidth, switchHeight, 17,
+                         kenBurns ? colors.accent : colors.border);
+    screen.fillCircle(switchX + (kenBurns ? switchWidth - 17 : 17), switchY + 17, 12,
+                      kenBurns ? colors.onAccent : colors.muted);
 }
 
 bool drawPhotos(const Palette& colors, uint32_t now) {
@@ -465,6 +512,8 @@ bool drawPhotos(const Palette& colors, uint32_t now) {
         } else {
             memcpy(pixels, photoFrame, frameBytes);
         }
+    } else if (automaticPhotos) {
+        screen.fillScreen(0);
     } else {
         screen.fillScreen(colors.background);
         const char* status = photoState == PhotoState::Empty ? "No photos for today" :
@@ -476,14 +525,16 @@ bool drawPhotos(const Palette& colors, uint32_t now) {
         screen.fillRoundRect(x, photoControlsY, 116, photoControlsHeight, 13, colors.surface);
         text(x + 15, photoControlsY + 30, FreeSans9pt7b, colors.ink, label);
     };
-    button(660, "Done");
-    if (!photoLoading && photoCount > 1) {
-        button(24, "Previous");
-        button(152, "Next");
-    }
-    if (!relayConfigured && photoState == PhotoState::Ready) {
-        screen.fillRoundRect(24, photoControlsY, 186, photoControlsHeight, 13, colors.surface);
-        text(39, photoControlsY + 30, FreeSans9pt7b, colors.ink, "Synthetic preview");
+    if (!automaticPhotos) {
+        button(660, "Done");
+        if (!photoLoading && photoCount > 1) {
+            button(24, "Previous");
+            button(152, "Next");
+        }
+        if (!relayConfigured && photoState == PhotoState::Ready) {
+            screen.fillRoundRect(24, photoControlsY, 186, photoControlsHeight, 13, colors.surface);
+            text(39, photoControlsY + 30, FreeSans9pt7b, colors.ink, "Synthetic preview");
+        }
     }
     if (!kenBurns || photoState != PhotoState::Ready) return presentFrame();
     framePresented = false;
@@ -1072,8 +1123,9 @@ bool begin(Room local, const Room (&remote)[remoteRoomCount], bool photoRelayCon
     if (themeStorageReady) {
         darkMode = themeStorage.getBool(themeKey, false);
         kenBurns = themeStorage.getBool(motionKey, false);
+        idlePhotos = themeStorage.getBool(screensaverKey, false);
     } else {
-        Serial.println("Unable to open touchscreen theme storage; changes won't survive reboot.");
+        Serial.println("Unable to open touchscreen settings storage; changes won't survive reboot.");
     }
     screen.setTextWrap(false);
     if (!render() || !setBacklight(true)) return false;
@@ -1103,15 +1155,6 @@ void tick() {
         updateTouch();
         now = millis();
     }
-    if (touchAddress && !screenAsleep && !fingerDown && now - lastActivity >= screenIdleMs) {
-        if (setBacklight(false)) {
-            screenAsleep = true;
-            if (view == View::Photos) closePhotos();
-            Serial.println("Touchscreen backlight off (idle).");
-        } else {
-            lastActivity = now - screenIdleMs + 3000;
-        }
-    }
     if (view == View::Photos) {
         PhotoReply reply;
         portENTER_CRITICAL(&photoLock);
@@ -1131,11 +1174,30 @@ void tick() {
             photoPosition = reply.position;
             photoStarted = nextDraw = now;
         }
-        if (!photoLoading && photoState == PhotoState::Ready && photoCount > 1 &&
-            now - photoStarted >= photoDurationMs) {
-            requestPhoto(1);
-            now = millis();
+    }
+    if (touchAddress && !screenAsleep && !fingerDown && now - lastActivity >= screenIdleMs) {
+        const bool photoFailed = view == View::Photos &&
+            (photoState == PhotoState::Empty || photoState == PhotoState::Unavailable ||
+             (photoLoading && now - photoRequestedAt >= photoLoadTimeoutMs));
+        if (idlePhotos && relayConfigured && !photoFailed && WiFi.status() == WL_CONNECTED) {
+            if (view != View::Photos) {
+                startPhotos(true);
+            } else if (!automaticPhotos) {
+                automaticPhotos = true;
+                nextDraw = now;
+            }
+        } else if (setBacklight(false)) {
+            screenAsleep = true;
+            if (view == View::Photos) closePhotos();
+            Serial.println("Touchscreen backlight off (idle).");
+        } else {
+            lastActivity = now - screenIdleMs + 3000;
         }
+    }
+    if (view == View::Photos && !photoLoading && photoState == PhotoState::Ready &&
+        photoCount > 1 && now - photoStarted >= photoDurationMs) {
+        requestPhoto(1);
+        now = millis();
     }
     if (!screenAsleep && static_cast<int32_t>(now - nextDraw) >= 0) {
         const bool animate = view == View::Photos && photoState == PhotoState::Ready && kenBurns && !photoLoading;

@@ -53,20 +53,23 @@ not refreshed for three minutes. An unconfigured or unavailable remote room
 has no inferred values. Serial output reports TLS, MQTT and HTTP failures
 without printing the keys.
 
-After two minutes without touch, the LCD backlight turns off while sensing,
-uploading and history refresh continue. Tap once to wake the display; the wake
-tap does not change the selected room or metric.
+In **Settings → Idle screensaver**, choose **Black screen** (the default) or
+**Photo slideshow**. After two minutes without touch, the screen turns off or
+starts today's photo playlist. A missing relay, offline Wi-Fi, an empty playlist
+or a failed photo load falls back to screen off. The choice survives a reboot.
+Tap once to wake or leave the screensaver; that tap doesn't select a room or
+metric. Sensing, uploads and history refresh continue in either mode.
 Open **Settings** and use **Display appearance** to switch between light and
 dark themes. **Back** returns to the previous view. The Waveshare remembers the
-choice after a reboot; either theme uses the same idle timeout.
+choice after a reboot.
 The display skips unchanged frames and updates only changed bands of rows
 to reduce visible tearing during periodic refreshes.
 
-In **Settings**, turn on **Ken Burns effect** to pan and zoom slowly during the
-photo slideshow. It is off by default and the choice survives a reboot.
+Under **Settings → Photo slideshow**, use the **Ken Burns effect** switch to
+enable slow pan and zoom. It is off by default and the choice survives a reboot.
 **Preview slideshow** uses a built-in synthetic landscape without Wi-Fi or
-OneDrive. Tap **Done** to return to Settings. The two-minute idle timeout still
-turns off the screen.
+OneDrive. Tap **Done** to return to Settings. The built-in preview never starts
+automatically.
 
 To use a configured photo relay instead of the preview, set `PHOTO_RELAY_URL`
 and `PHOTO_RELAY_FUNCTION_KEY` in the ignored `waveshare_secrets.h` before
